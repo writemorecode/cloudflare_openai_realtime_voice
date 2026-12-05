@@ -15,8 +15,9 @@ import {
   type ExaminationSession,
   type ExaminationSummary,
   type RuntimeFactory,
-  type Transcript,
 } from "@ai-oral-exam/conversation-client";
+
+import { useSessionReview, type ReviewTranscript } from "./session-review";
 
 interface Services {
   readonly api: ConversationApi;
@@ -188,7 +189,6 @@ export function DashboardPage({
   readonly api: ConversationApi;
   readonly onLogout: () => void;
 }) {
-  const [courses, setCourses] = useState<CourseSummary[]>([]);
   const [examinations, setExaminations] = useState<ExaminationSummary[]>([]);
   const [loading, setLoading] = useState(true);
   const [startingId, setStartingId] = useState<string | null>(null);
@@ -196,16 +196,12 @@ export function DashboardPage({
 
   useEffect(() => {
     let disposed = false;
-    void Promise.all([api.listCourses(), api.listExaminations()]).then(
-      ([courseResult, examResult]) => {
-        if (disposed) return;
-        setLoading(false);
-        if (!courseResult.isOk()) return setError(messageFor(courseResult.error));
-        if (!examResult.isOk()) return setError(messageFor(examResult.error));
-        setCourses(courseResult.value.courses);
-        setExaminations(examResult.value.examinations);
-      },
-    );
+    void api.listExaminations().then((result) => {
+      if (disposed) return;
+      setLoading(false);
+      if (result.isOk()) setExaminations(result.value.examinations);
+      else setError(messageFor(result.error));
+    });
     return () => {
       disposed = true;
     };
@@ -252,10 +248,7 @@ export function DashboardPage({
             {examinations.map((examination) => (
               <article className="exam-card" key={examination.id}>
                 <div>
-                  <p className="subject-label">
-                    {courses.find((course) => course.id === examination.courseId)?.name ??
-                      examination.subject}
-                  </p>
+                  <p className="subject-label">{examination.subject}</p>
                   <h3>{examination.name}</h3>
                   <p>
                     {examination.questionCount} question{examination.questionCount === 1 ? "" : "s"}
@@ -581,10 +574,8 @@ function CreateExaminationForm({
       return;
     }
     setError(null);
-    const created = await onCreate(courseId, {
+    const created = await onCreate(course.id, {
       name: name.trim(),
-      // Keep populating the legacy database field until it is migrated away.
-      subject: course.name,
       questions: normalizedQuestions,
     });
     if (created) {
@@ -828,66 +819,23 @@ export function ConversationPage({
   );
 }
 
-export function ReviewSessionPage({
-  examinationSessionId,
-  api,
-  navigate,
-}: PageProps & { readonly examinationSessionId: string; readonly api: ConversationApi }) {
-  const [session, setSession] = useState<ExaminationSession | null>(null);
-  const [loading, setLoading] = useState(true);
-  const [error, setError] = useState<string | null>(null);
-  const [transcript, setTranscript] = useState<Transcript | null>(null);
-  const [transcriptError, setTranscriptError] = useState<string | null>(null);
-  const [transcriptLoading, setTranscriptLoading] = useState(false);
+type ReviewSessionPageProps = PageProps & {
+  readonly examinationSessionId: string;
+  readonly api: ConversationApi;
+};
+
+export function ReviewSessionPage(props: ReviewSessionPageProps) {
+  return <SessionReview key={props.examinationSessionId} {...props} />;
+}
+
+function SessionReview({ examinationSessionId, api, navigate }: ReviewSessionPageProps) {
+  const review = useSessionReview(api, examinationSessionId);
   const [playbackMs, setPlaybackMs] = useState(0);
   const audioRef = useRef<HTMLAudioElement>(null);
-
-  useEffect(() => {
-    let disposed = false;
-    let timer: number | null = null;
-    const refresh = async () => {
-      const result = await api.getExaminationSession(examinationSessionId);
-      if (disposed) return;
-      if (!result.isOk()) {
-        setError(messageFor(result.error));
-        setLoading(false);
-        return;
-      }
-      setSession(result.value);
-      setLoading(false);
-      if (
-        result.value.recordingAvailable &&
-        (result.value.transcriptionStatus === "queued" ||
-          result.value.transcriptionStatus === "running")
-      ) {
-        timer = window.setTimeout(() => void refresh(), 5_000);
-      }
-    };
-    void refresh();
-    return () => {
-      disposed = true;
-      if (timer !== null) window.clearTimeout(timer);
-    };
-  }, [api, examinationSessionId]);
-
-  useEffect(() => {
-    if (session?.transcriptionStatus !== "complete") return;
-    let disposed = false;
-    setTranscriptLoading(true);
-    void api.getExaminationSessionTranscript(examinationSessionId).then((result) => {
-      if (disposed) return;
-      setTranscriptLoading(false);
-      if (result.isOk()) {
-        setTranscript(result.value);
-        setTranscriptError(null);
-      } else {
-        setTranscriptError(messageFor(result.error));
-      }
-    });
-    return () => {
-      disposed = true;
-    };
-  }, [api, examinationSessionId, session?.transcriptionStatus]);
+  const transcript =
+    review.status === "recording" && review.transcript.status === "ready"
+      ? review.transcript.transcript
+      : null;
 
   const participants = useMemo(
     () => new Map(transcript?.participants.map((participant) => [participant.id, participant])),
@@ -911,24 +859,18 @@ export function ReviewSessionPage({
         </button>
       </header>
       <main className="review-page">
-        {loading ? (
+        {review.status === "loading" ? (
           <p className="empty-state">Loading examination recording…</p>
-        ) : error ? (
-          <ErrorMessage>{error}</ErrorMessage>
-        ) : session === null || !session.recordingAvailable ? (
-          <section className="review-unavailable">
-            <p className="eyebrow">Review unavailable</p>
-            <h1>The recording is still being prepared</h1>
-            <p className="lead">Come back once the completed recording has been secured.</p>
-          </section>
-        ) : (
+        ) : review.status === "error" ? (
+          <ErrorMessage>{review.message}</ErrorMessage>
+        ) : review.status === "recording" ? (
           <>
             <section className="review-title">
               <p className="eyebrow">Completed examination</p>
-              <h1>{session.examinationName}</h1>
+              <h1>{review.session.examinationName}</h1>
               <p>
-                {session.subject} <span aria-hidden="true">·</span>{" "}
-                {new Date(session.createdAt).toLocaleString()}
+                {review.session.subject} <span aria-hidden="true">·</span>{" "}
+                {new Date(review.session.createdAt).toLocaleString()}
               </p>
             </section>
             <section className="review-player-card" aria-labelledby="recording-heading">
@@ -939,31 +881,13 @@ export function ReviewSessionPage({
                 </div>
                 <span className="complete-badge">Complete</span>
               </div>
-              <div className="transcript-status" aria-live="polite">
-                <span className={transcript !== null ? "ready" : ""} />
-                <div>
-                  <strong>
-                    {transcript !== null
-                      ? "Transcript available"
-                      : session.transcriptionStatus === "failed" || transcriptError !== null
-                        ? "Transcript unavailable"
-                        : "Transcription in progress"}
-                  </strong>
-                  <p>
-                    {transcript !== null
-                      ? "Select any passage below to seek to it in the recording."
-                      : session.transcriptionStatus === "failed" || transcriptError !== null
-                        ? "The recording can still be reviewed without a transcript."
-                        : "The transcript will appear automatically when processing is complete."}
-                  </p>
-                </div>
-              </div>
+              <TranscriptStatus transcript={review.transcript} />
               <audio
                 ref={audioRef}
                 className="review-audio"
                 controls
                 preload="metadata"
-                src={api.recordingUrl(session.id)}
+                src={api.recordingUrl(review.session.id)}
                 onTimeUpdate={(event) => setPlaybackMs(event.currentTarget.currentTime * 1_000)}
                 onSeeked={(event) => setPlaybackMs(event.currentTarget.currentTime * 1_000)}
               >
@@ -973,69 +897,104 @@ export function ReviewSessionPage({
             <aside className="review-details" aria-label="Session details">
               <div>
                 <span>Questions</span>
-                <strong>{session.questionCount}</strong>
+                <strong>{review.session.questionCount}</strong>
               </div>
               <div>
                 <span>Session status</span>
-                <strong>{session.conversationState ?? "Completed"}</strong>
+                <strong>{review.session.conversationState ?? "Completed"}</strong>
               </div>
             </aside>
-            <section className="review-transcript" aria-labelledby="transcript-heading">
-              <div className="transcript-heading">
-                <div>
-                  <p className="eyebrow">Full transcript</p>
-                  <h2 id="transcript-heading">Conversation</h2>
-                </div>
-              </div>
-              {transcriptLoading ? (
-                <p className="transcript-message">Loading transcript…</p>
-              ) : transcriptError !== null ? (
-                <ErrorMessage>{transcriptError}</ErrorMessage>
-              ) : transcript === null ? (
-                <p className="transcript-message">The transcript is not available yet.</p>
-              ) : transcript.turns.length === 0 ? (
-                <p className="transcript-message">No spoken turns were detected.</p>
-              ) : (
-                <div className="transcript-columns">
-                  <div className="transcript-column-headings" aria-hidden="true">
-                    <strong>Examiner</strong>
-                    <strong>Student</strong>
-                  </div>
-                  <div className="transcript-turns">
-                    {transcript.turns.map((turn) => {
-                      const participant = participants.get(turn.participantId);
-                      const role = participant?.role ?? "unknown";
-                      const timing =
-                        playbackMs >= turn.startMs && playbackMs < turn.endMs
-                          ? "active"
-                          : playbackMs >= turn.endMs
-                            ? "past"
-                            : "upcoming";
-                      return (
-                        <div className={`transcript-row ${role}`} key={turn.id}>
-                          <button
-                            className={`transcript-turn ${timing}`}
-                            type="button"
-                            aria-current={timing === "active" ? "true" : undefined}
-                            onClick={() => seekTo(turn.startMs)}
-                          >
-                            <span className="transcript-speaker">
-                              {participant?.displayName ?? "Unknown speaker"}
-                            </span>
-                            <time>{formatTranscriptTime(turn.startMs)}</time>
-                            <span className="transcript-text">{turn.text}</span>
-                          </button>
-                        </div>
-                      );
-                    })}
+            {transcript !== null && (
+              <section className="review-transcript" aria-labelledby="transcript-heading">
+                <div className="transcript-heading">
+                  <div>
+                    <p className="eyebrow">Full transcript</p>
+                    <h2 id="transcript-heading">Conversation</h2>
                   </div>
                 </div>
-              )}
-            </section>
+                {transcript.turns.length === 0 ? (
+                  <p className="transcript-message">No spoken turns were detected.</p>
+                ) : (
+                  <div className="transcript-columns">
+                    <div className="transcript-column-headings" aria-hidden="true">
+                      <strong>Examiner</strong>
+                      <strong>Student</strong>
+                    </div>
+                    <div className="transcript-turns">
+                      {transcript.turns.map((turn) => {
+                        const participant = participants.get(turn.participantId);
+                        const role = participant?.role ?? "unknown";
+                        const timing =
+                          playbackMs >= turn.startMs && playbackMs < turn.endMs
+                            ? "active"
+                            : playbackMs >= turn.endMs
+                              ? "past"
+                              : "upcoming";
+                        return (
+                          <div className={`transcript-row ${role}`} key={turn.id}>
+                            <button
+                              className={`transcript-turn ${timing}`}
+                              type="button"
+                              aria-current={timing === "active" ? "true" : undefined}
+                              onClick={() => seekTo(turn.startMs)}
+                            >
+                              <span className="transcript-speaker">
+                                {participant?.displayName ?? "Unknown speaker"}
+                              </span>
+                              <time>{formatTranscriptTime(turn.startMs)}</time>
+                              <span className="transcript-text">{turn.text}</span>
+                            </button>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
+              </section>
+            )}
           </>
+        ) : (
+          <section className="review-unavailable">
+            <p className="eyebrow">Review unavailable</p>
+            <h1>The recording is still being prepared</h1>
+            <p className="lead">Come back once the completed recording has been secured.</p>
+          </section>
         )}
       </main>
     </PageFrame>
+  );
+}
+
+const transcriptStatusCopy = {
+  not_scheduled: [
+    "No transcript available",
+    "No transcription job is scheduled for this recording.",
+  ],
+  processing: [
+    "Transcription in progress",
+    "The transcript will appear automatically when processing is complete.",
+  ],
+  loading: ["Loading transcript…", "You can listen to the recording while the transcript loads."],
+  unavailable: [
+    "Transcript unavailable",
+    "The recording can still be reviewed without a transcript.",
+  ],
+  ready: ["Transcript available", "Select any passage below to seek to it in the recording."],
+} satisfies Record<ReviewTranscript["status"], [string, string]>;
+
+function TranscriptStatus({ transcript }: { readonly transcript: ReviewTranscript }) {
+  const [title, detail] = transcriptStatusCopy[transcript.status];
+  return (
+    <div className="transcript-status" aria-live="polite">
+      <span className={transcript.status === "ready" ? "ready" : ""} />
+      <div>
+        <strong>{title}</strong>
+        <p>{detail}</p>
+        {transcript.status === "unavailable" && transcript.message && (
+          <ErrorMessage>{transcript.message}</ErrorMessage>
+        )}
+      </div>
+    </div>
   );
 }
 

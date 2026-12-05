@@ -1,9 +1,12 @@
 import { spawn } from "node:child_process";
-import { createHash } from "node:crypto";
 import { AwsClient } from "aws4fetch";
 import { Result } from "better-result";
 import { z } from "zod";
 
+import {
+  registerTranscriptionSql,
+  transcriptionJobId,
+} from "../src/worker/transcription/job-registration.ts";
 import { executeD1, firstStatementRows, quoteSql } from "./auth-user-utils.mjs";
 
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
@@ -24,7 +27,7 @@ export function parseTranscriptionTriggerArguments(argv) {
   return Result.ok({ location, conversationId });
 }
 
-const RECORDING_EXTENSIONS = ["webm", "ogg", "mp4"];
+const RECORDING_EXTENSIONS = ["webm", "ogg", "m4a", "mp4"];
 
 export async function findRecording({
   accountId,
@@ -79,7 +82,7 @@ export async function createTranscriptionJob({
   recording,
   now = Date.now(),
 }) {
-  const jobId = transcriptionJobId(conversationId, recording.objectKey, recording.etag);
+  const jobId = await transcriptionJobId(conversationId, recording);
   const sql = transcriptionJobSql({ jobId, conversationId, recording, now });
   const execution = await executeD1({ database, location, sql, json: true });
   if (!execution.isOk()) return execution;
@@ -98,16 +101,16 @@ export async function createTranscriptionJob({
 }
 
 export function transcriptionJobSql({ jobId, conversationId, recording, now }) {
-  return `INSERT INTO transcription_jobs (
-  id, examination_session_id, source_object_key, source_etag, model, status, created_at
-)
-SELECT ${quoteSql(jobId)}, sessions.id, ${quoteSql(recording.objectKey)},
-       ${quoteSql(recording.etag)}, 'gpt-4o-transcribe-diarize', 'queued', ${now}
-FROM examination_sessions AS sessions
-WHERE sessions.conversation_id = ${quoteSql(conversationId)}
-  AND sessions.question_state = 'complete'
-ON CONFLICT(source_object_key, source_etag) DO UPDATE SET model = excluded.model
-RETURNING id;`;
+  return registerTranscriptionSql(
+    [
+      quoteSql(jobId),
+      quoteSql(recording.objectKey),
+      quoteSql(recording.etag),
+      String(now),
+      quoteSql(conversationId),
+    ],
+    "manual",
+  );
 }
 
 export function workflowTriggerArguments({
@@ -154,11 +157,6 @@ export async function triggerWorkflow(options, spawnProcess = spawn) {
   return exitCode.value === 0
     ? Result.ok(undefined)
     : Result.err(new Error(`Wrangler exited with status ${exitCode.value}.`));
-}
-
-function transcriptionJobId(conversationId, objectKey, etag) {
-  const hash = createHash("sha256").update(`${objectKey}\n${etag}`).digest("hex");
-  return `transcription-${conversationId}-${hash.slice(0, 24)}`;
 }
 
 function normalizeEtag(value) {

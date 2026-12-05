@@ -222,7 +222,6 @@ describe("conversation pages", () => {
 
     expect(conversationApi.createExamination).toHaveBeenCalledWith(course.id, {
       name: "Operating systems oral",
-      subject: "Computer science",
       questions: ["Explain virtual memory.", "What causes deadlock?"],
     });
     expect(conversationApi.createExamination).toHaveBeenCalledOnce();

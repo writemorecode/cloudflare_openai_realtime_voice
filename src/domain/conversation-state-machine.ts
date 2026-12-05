@@ -112,10 +112,16 @@ export type TransportState =
 
 export type ArtifactState =
   | Readonly<{ status: ArtifactStatus.Pending }>
-  | Readonly<{ status: ArtifactStatus.Recording; recordingId: RecordingId; startedAt: UnixMillis }>
+  | Readonly<{
+      status: ArtifactStatus.Recording;
+      recordingId: RecordingId;
+      startedAt: UnixMillis;
+      uploadToken?: string | undefined;
+    }>
   | Readonly<{
       status: ArtifactStatus.Uploading;
       recordingId: RecordingId;
+      uploadToken?: string | undefined;
       expectedR2Key: R2ObjectKey;
       startedAt: UnixMillis;
       deadlineAt: UnixMillis;
@@ -209,7 +215,7 @@ export type TransportConnectedEvent = EventVariant<
 >;
 export type RecordingStartedEvent = EventVariant<
   ConversationEventType.RecordingStarted,
-  { recordingId: RecordingId }
+  { recordingId: RecordingId; uploadToken?: string }
 >;
 export type SessionStartedEvent = EventVariant<
   ConversationEventType.SessionStarted,
@@ -454,6 +460,7 @@ function fromStarting(
             status: ArtifactStatus.Recording,
             recordingId: event.recordingId,
             startedAt: event.at,
+            uploadToken: event.uploadToken,
           },
         }),
       );
@@ -643,11 +650,21 @@ function fromEnding(
     case ConversationEventType.RecordingUploadStarted: {
       const failure = guardRecordingId(state, event.type, event.recordingId);
       if (failure !== null) return Result.err(failure);
+      const artifact = state.data.artifact;
+      if (artifact.status !== ArtifactStatus.Recording) {
+        return Result.err({
+          kind: "guard_failed",
+          state: state.tag,
+          event: event.type,
+          reason: "artifact must be recording",
+        });
+      }
       return Result.ok(
         revise(state, event.at, {
           artifact: {
             status: ArtifactStatus.Uploading,
             recordingId: event.recordingId,
+            uploadToken: artifact.uploadToken,
             expectedR2Key: event.expectedR2Key,
             startedAt: event.at,
             deadlineAt: event.artifactDeadlineAt,

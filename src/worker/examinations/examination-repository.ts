@@ -87,7 +87,7 @@ export interface StoredExaminationSession {
 
 export interface CreateExaminationInput {
   readonly id: string;
-  readonly courseId: string;
+  readonly course: { readonly id: string; readonly name: string };
   readonly userId: number;
   readonly request: CreateExaminationRequest;
   readonly questionIds: readonly string[];
@@ -118,10 +118,10 @@ export async function insertExamination(
       )
       .bind(
         input.id,
-        input.courseId,
+        input.course.id,
         input.userId,
         input.request.name,
-        input.request.subject,
+        input.course.name,
         input.createdAt,
       ),
     ...questions.map((question) =>
@@ -136,9 +136,9 @@ export async function insertExamination(
   await database.batch(statements);
   return Result.ok({
     id: input.id,
-    courseId: input.courseId,
+    courseId: input.course.id,
     name: input.request.name,
-    subject: input.request.subject,
+    subject: input.course.name,
     questionCount: input.request.questions.length,
     createdAt: input.createdAt,
     questions,
@@ -355,27 +355,11 @@ export async function completeExaminationQuestion(
   return current.isOk() ? Result.ok({ status: "advanced", current: current.value }) : current;
 }
 
-export type TranscriptionStatus = "queued" | "running" | "complete" | "failed";
-
-export async function findLatestTranscriptionStatus(
-  database: D1Database,
-  examinationSessionId: string,
-): Promise<TranscriptionStatus | null> {
-  const row = await database
-    .prepare(
-      `SELECT status FROM transcription_jobs
-       WHERE examination_session_id = ? ORDER BY created_at DESC LIMIT 1`,
-    )
-    .bind(examinationSessionId)
-    .first<{ status: TranscriptionStatus }>();
-  return row?.status ?? null;
-}
-
 export function publicExaminationSession(
   session: StoredExaminationSession,
   state: ExaminationSession["conversationState"],
   recordingAvailable: boolean,
-  transcriptionStatus: TranscriptionStatus | null,
+  transcriptionStatus: ExaminationSession["transcriptionStatus"],
 ): ExaminationSession {
   return {
     id: session.id,

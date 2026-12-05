@@ -18,6 +18,7 @@ export const examinationSummarySchema = z.object({
   id: uuidSchema,
   courseId: uuidSchema,
   name: z.string().min(1).max(160),
+  // Historical label: new examinations snapshot the Course name at creation.
   subject: z.string().min(1).max(160),
   questionCount: z.number().int().positive(),
   createdAt: unixMillisSchema,
@@ -36,7 +37,6 @@ export const examinationListSchema = z.object({
 /** Validates the payload used to create an examination. */
 export const createExaminationRequestSchema = z.object({
   name: z.string().trim().min(1).max(160),
-  subject: z.string().trim().min(1).max(160),
   questions: z.array(z.string().trim().min(1).max(4000)).min(1).max(100),
 });
 

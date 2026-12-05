@@ -17,16 +17,14 @@ import {
 import {
   createTranscript,
   openAiTranscriptionResponseSchema,
-  TRANSCRIPTION_MODEL,
   transcriptArtifactKey,
 } from "./transcript-artifacts";
-
-export interface TranscriptionWorkflowParams {
-  readonly jobId: string;
-  readonly conversationId: string;
-  readonly objectKey: string;
-  readonly etag: string;
-}
+import { TRANSCRIPTION_MODEL } from "./job-registration";
+import {
+  finishTranscriptionJob,
+  startTranscriptionJob,
+  type TranscriptionWorkflowParams,
+} from "./transcription-jobs";
 
 interface StoredTranscriptResult {
   readonly transcriptKey: string;
@@ -71,15 +69,19 @@ export class TranscriptionWorkflow extends WorkflowEntrypoint<Env, Transcription
               ),
             );
           }
-          await runStage(params, "start_job", "job_start_failed", "d1_error", () =>
-            this.env.EXAM_DB.prepare(
-              `UPDATE transcription_jobs
-               SET status = 'running', started_at = COALESCE(started_at, ?), error_code = NULL
-               WHERE id = ? AND source_object_key = ? AND source_etag = ?`,
-            )
-              .bind(Date.now(), params.jobId, params.objectKey, params.etag)
-              .run(),
+          const started = await runStage(params, "start_job", "job_start_failed", "d1_error", () =>
+            startTranscriptionJob(this.env.EXAM_DB, params, Date.now()),
           );
+          if (!started)
+            return failStep(
+              createLoggedStageFailure(
+                params,
+                "start_job",
+                "job_start_failed",
+                "validation_error",
+                0,
+              ),
+            );
           return { size: recording.size };
         });
 
@@ -97,7 +99,8 @@ export class TranscriptionWorkflow extends WorkflowEntrypoint<Env, Transcription
               "r2_error",
               () => this.env.RECORDINGS.get(params.objectKey),
             );
-            if (recording === null) {
+            if (recording === null || recording.etag !== params.etag) {
+              await recording?.body?.cancel();
               return failStep(
                 createLoggedStageFailure(
                   params,
@@ -163,7 +166,7 @@ export class TranscriptionWorkflow extends WorkflowEntrypoint<Env, Transcription
             }
             const response = parsed.data;
             const generatedAt = Date.now();
-            const key = transcriptArtifactKey(params.objectKey);
+            const key = transcriptArtifactKey(params.objectKey, params.jobId);
             if (!key.isOk()) return failStep(key.error);
             const transcriptKey = key.value;
             const source = { objectKey: params.objectKey, etag: params.etag };
@@ -184,13 +187,10 @@ export class TranscriptionWorkflow extends WorkflowEntrypoint<Env, Transcription
 
         await step.do("complete transcription job", async () => {
           await runStage(params, "complete_job", "job_completion_failed", "d1_error", () =>
-            this.env.EXAM_DB.prepare(
-              `UPDATE transcription_jobs
-               SET status = 'complete', transcript_key = ?, completed_at = ?, error_code = NULL
-               WHERE id = ?`,
-            )
-              .bind(transcript.transcriptKey, Date.now(), params.jobId)
-              .run(),
+            finishTranscriptionJob(this.env.EXAM_DB, params, {
+              transcriptKey: transcript.transcriptKey,
+              completedAt: Date.now(),
+            }),
           );
           return { completed: true };
         });
@@ -212,13 +212,10 @@ export class TranscriptionWorkflow extends WorkflowEntrypoint<Env, Transcription
       errorCode: failure.errorCode,
     });
     await step.do("record transcription failure", async () => {
-      await this.env.EXAM_DB.prepare(
-        `UPDATE transcription_jobs
-           SET status = 'failed', error_code = ?, completed_at = ?
-           WHERE id = ?`,
-      )
-        .bind(failure.errorCode, Date.now(), params.jobId)
-        .run();
+      await finishTranscriptionJob(this.env.EXAM_DB, params, {
+        errorCode: failure.errorCode,
+        completedAt: Date.now(),
+      });
       return { failed: true };
     });
     // Do not preserve provider errors because they can contain sensitive response details.

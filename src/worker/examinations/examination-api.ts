@@ -27,7 +27,6 @@ import {
   completeExaminationQuestion,
   findExamination,
   findExaminationSessionById,
-  findLatestTranscriptionStatus,
   getCurrentExaminationQuestion,
   insertExamination,
   insertExaminationSession,
@@ -36,6 +35,9 @@ import {
   publicExaminationSession,
   type StoredExaminationSession,
 } from "./examination-repository";
+
+import type { RecordingSource } from "../transcription/job-registration";
+import { findRecordingTranscription } from "../transcription/transcription-jobs";
 
 const MAX_EXAMINATION_BODY_BYTES = 512 * 1024;
 const MAX_TRANSCRIPT_BODY_BYTES = 5 * 1024 * 1024;
@@ -67,12 +69,13 @@ export async function createExamination(
 ): Promise<ApiResult<ExaminationApiResult>> {
   const parsed = await readJson(request, createExaminationRequestSchema);
   if (!parsed.isOk()) return parsed;
-  const course = await Result.tryPromise({
+  const found = await Result.tryPromise({
     try: () => findCourse(env.EXAM_DB, courseId),
     catch: examinationOperationFailed("find_course_for_examination"),
   });
-  if (!course.isOk()) return course;
-  if (course.value === null) {
+  if (!found.isOk()) return found;
+  const course = found.value;
+  if (course === null) {
     return Result.err(new ApiError(404, "course_not_found", "Course not found."));
   }
   const examinationId = dependencies.ids.randomUuid();
@@ -81,7 +84,7 @@ export async function createExamination(
     try: () =>
       insertExamination(env.EXAM_DB, {
         id: examinationId,
-        courseId,
+        course,
         userId: user.id,
         request: parsed.value,
         questionIds,
@@ -186,14 +189,10 @@ export async function createExaminationSession(
     );
   }
 
-  const publicSession = publicExaminationSession(
-    session.value,
-    initialized.value.state.tag,
-    isRecordingAvailable(initialized.value.state),
-    null,
-  );
+  const publicSession = await presentSession(session.value, initialized.value.state, env.EXAM_DB);
+  if (!publicSession.isOk()) return publicSession;
   return Result.ok({
-    response: Response.json(publicSession, {
+    response: Response.json(publicSession.value, {
       status: initialized.value.status === "initialized" ? 201 : 200,
       headers: { "Cache-Control": "no-store" },
     }),
@@ -260,26 +259,16 @@ export async function getExaminationSessionRecording(
   if (!stored.isOk()) return stored;
   const state = await readConversationState(stored.value.conversationId, dependencies);
   if (!state.isOk()) return state;
-  if (
-    state.value?.tag !== ConversationStateTag.Completed ||
-    state.value.data.artifact.status !== ArtifactStatus.Ready
-  ) {
-    return Result.err(
-      new ApiError(409, "recording_not_ready", "The examination recording is not ready."),
-    );
-  }
+  const source = verifiedRecording(state.value);
+  if (source === null) return Result.err(recordingNotReady());
 
-  const objectKey = state.value.data.artifact.r2Key;
+  const { objectKey } = source;
   const head = await Result.tryPromise({
     try: () => env.RECORDINGS.head(objectKey),
     catch: examinationOperationFailed("head_examination_recording"),
   });
   if (!head.isOk()) return head;
-  if (head.value === null) {
-    return Result.err(
-      new ApiError(409, "recording_not_ready", "The examination recording is not ready."),
-    );
-  }
+  if (head.value?.etag !== source.etag) return Result.err(recordingNotReady());
   const range = parseRange(request.headers.get("Range"), head.value.size);
   if (!range.isOk()) return range;
   const object = await Result.tryPromise({
@@ -288,10 +277,9 @@ export async function getExaminationSessionRecording(
     catch: examinationOperationFailed("get_examination_recording"),
   });
   if (!object.isOk()) return object;
-  if (object.value === null) {
-    return Result.err(
-      new ApiError(409, "recording_not_ready", "The examination recording is not ready."),
-    );
+  if (object.value?.etag !== source.etag) {
+    await object.value?.body.cancel().catch(() => undefined);
+    return Result.err(recordingNotReady());
   }
 
   const headers = new Headers({
@@ -324,38 +312,26 @@ export async function getExaminationSessionTranscript(
   examinationSessionId: string,
   user: AuthenticatedUser,
   env: Env,
+  dependencies: Pick<FoundationDependencies, "conversations">,
 ): Promise<ApiResult<ExaminationApiResult>> {
   const stored = await ownedSession(examinationSessionId, user, env);
   if (!stored.isOk()) return stored;
-  const artifact = await Result.tryPromise({
-    try: () =>
-      env.EXAM_DB.prepare(
-        `SELECT transcript_key AS transcriptKey FROM transcription_jobs
-         WHERE examination_session_id = ? AND status = 'complete'
-           AND transcript_key IS NOT NULL
-         ORDER BY created_at DESC LIMIT 1`,
-      )
-        .bind(examinationSessionId)
-        .first<{ transcriptKey: string }>(),
-    catch: examinationOperationFailed("find_examination_transcript"),
-  });
-  if (!artifact.isOk()) return artifact;
-  if (artifact.value === null) {
-    return Result.err(
-      new ApiError(409, "transcript_not_ready", "The examination transcript is not ready."),
-    );
+  const state = await readConversationState(stored.value.conversationId, dependencies);
+  if (!state.isOk()) return state;
+  const source = verifiedRecording(state.value);
+  if (source === null) return Result.err(transcriptNotReady());
+  const job = await readRecordingTranscription(env.EXAM_DB, stored.value.id, source);
+  if (!job.isOk()) return job;
+  if (job.value?.status !== "complete" || job.value.transcriptKey === null) {
+    return Result.err(transcriptNotReady());
   }
-  const transcriptKey = artifact.value.transcriptKey;
+  const transcriptKey = job.value.transcriptKey;
   const object = await Result.tryPromise({
     try: () => env.RECORDINGS.get(transcriptKey),
     catch: examinationOperationFailed("get_examination_transcript"),
   });
   if (!object.isOk()) return object;
-  if (object.value === null) {
-    return Result.err(
-      new ApiError(409, "transcript_not_ready", "The examination transcript is not ready."),
-    );
-  }
+  if (object.value === null) return Result.err(transcriptNotReady());
   const transcriptObject = object.value;
   if (transcriptObject.size > MAX_TRANSCRIPT_BODY_BYTES) {
     return Result.err(
@@ -367,7 +343,12 @@ export async function getExaminationSessionTranscript(
     catch: examinationOperationFailed("parse_examination_transcript"),
   });
   if (!parsed.isOk()) return parsed;
-  if (!parsed.value.success || parsed.value.data.conversationId !== stored.value.conversationId) {
+  if (
+    !parsed.value.success ||
+    parsed.value.data.conversationId !== stored.value.conversationId ||
+    parsed.value.data.source.objectKey !== source.objectKey ||
+    parsed.value.data.source.etag !== source.etag
+  ) {
     return Result.err(
       new ApiError(500, "invalid_transcript", "The examination transcript is invalid."),
     );
@@ -515,19 +496,39 @@ async function hydrateSession(
 ): Promise<ApiResult<ExaminationSession>> {
   const state = await readConversationState(stored.conversationId, dependencies);
   if (!state.isOk()) return state;
-  const transcriptionStatus = await Result.tryPromise({
-    try: () => findLatestTranscriptionStatus(env.EXAM_DB, stored.id),
-    catch: examinationOperationFailed("find_transcription_status"),
-  });
-  if (!transcriptionStatus.isOk()) return transcriptionStatus;
+  return presentSession(stored, state.value, env.EXAM_DB);
+}
+
+async function presentSession(
+  stored: StoredExaminationSession,
+  state: ConversationState | null,
+  database: D1Database,
+): Promise<ApiResult<ExaminationSession>> {
+  const source = verifiedRecording(state);
+  const job =
+    source === null
+      ? Result.ok(null)
+      : await readRecordingTranscription(database, stored.id, source);
+  if (!job.isOk()) return job;
   return Result.ok(
     publicExaminationSession(
       stored,
-      state.value?.tag ?? null,
-      state.value === null ? false : isRecordingAvailable(state.value),
-      transcriptionStatus.value,
+      state?.tag ?? null,
+      source !== null,
+      job.value?.status ?? null,
     ),
   );
+}
+
+function readRecordingTranscription(
+  database: D1Database,
+  examinationSessionId: string,
+  source: RecordingSource,
+) {
+  return Result.tryPromise({
+    try: () => findRecordingTranscription(database, examinationSessionId, source),
+    catch: examinationOperationFailed("find_recording_transcription"),
+  });
 }
 
 async function readConversationState(
@@ -547,11 +548,19 @@ async function readConversationState(
     : Result.err(examinationFailure("read_conversation_state", stored.value.error));
 }
 
-function isRecordingAvailable(state: ConversationState): boolean {
-  return (
-    state.tag === ConversationStateTag.Completed &&
-    state.data.artifact.status === ArtifactStatus.Ready
-  );
+function verifiedRecording(state: ConversationState | null): RecordingSource | null {
+  const artifact = state?.data.artifact;
+  return state?.tag === ConversationStateTag.Completed && artifact?.status === ArtifactStatus.Ready
+    ? { objectKey: artifact.r2Key, etag: artifact.r2Etag }
+    : null;
+}
+
+function recordingNotReady(): ApiError {
+  return new ApiError(409, "recording_not_ready", "The examination recording is not ready.");
+}
+
+function transcriptNotReady(): ApiError {
+  return new ApiError(409, "transcript_not_ready", "The examination transcript is not ready.");
 }
 
 function questionResult(

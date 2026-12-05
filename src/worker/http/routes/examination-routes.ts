@@ -183,7 +183,12 @@ export function createExaminationSessionRoutes() {
       if (!user.isOk()) return respond(context, Result.err(user.error));
       return respond(
         context,
-        await getExaminationSessionTranscript(examinationSessionId.value, user.value, context.env),
+        await getExaminationSessionTranscript(
+          examinationSessionId.value,
+          user.value,
+          context.env,
+          context.get("dependencies"),
+        ),
       );
     },
   );

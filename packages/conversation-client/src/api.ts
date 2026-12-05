@@ -284,6 +284,7 @@ export class HttpConversationApi implements ConversationApi {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ uploadId: upload.uploadId, objectKey: upload.objectKey, parts }),
       },
+      "retry-once",
     );
     if (!response.isOk()) return response;
     const refreshed = await this.getState(conversationId);
@@ -357,20 +358,29 @@ export class HttpConversationApi implements ConversationApi {
   private async fetchResponse(
     path: string,
     init: RequestInit,
+    retry: "retry-once" | "no-retry" = "no-retry",
   ): Promise<Result<Response, ConversationClientError>> {
-    const responseResult = await Result.tryPromise({
-      try: () => {
-        const headers = new Headers(init.headers);
-        const url = new URL(path, this.config.baseUrl);
-        return fetch(url, {
-          ...init,
-          credentials: "same-origin",
-          headers,
-        });
-      },
-      catch: (cause) =>
-        conversationClientError("request_failed", "The request could not be completed.", cause),
-    });
+    const send = () =>
+      Result.tryPromise({
+        try: () => {
+          const headers = new Headers(init.headers);
+          const url = new URL(path, this.config.baseUrl);
+          return fetch(url, {
+            ...init,
+            credentials: "same-origin",
+            headers,
+          });
+        },
+        catch: (cause) =>
+          conversationClientError("request_failed", "The request could not be completed.", cause),
+      });
+    let responseResult = await send();
+    if (retry === "retry-once" && (!responseResult.isOk() || responseResult.value.status >= 500)) {
+      if (responseResult.isOk()) {
+        await responseResult.value.body?.cancel().catch(() => undefined);
+      }
+      responseResult = await send();
+    }
     if (!responseResult.isOk()) return Result.err(responseResult.error);
     const response = responseResult.value;
     if (!response.ok) {

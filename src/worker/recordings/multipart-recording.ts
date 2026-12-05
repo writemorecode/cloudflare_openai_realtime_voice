@@ -15,7 +15,7 @@ import type {
   AggregateStoreResult,
 } from "../../durable-object/conversation-aggregate-store";
 import { applyConversationEvent } from "../conversations/apply-event-retry";
-import { enqueueCompletedRecordingTranscription } from "../transcription/enqueue-transcription";
+import { enqueueCompletedRecordingTranscription } from "../transcription/transcription-jobs";
 import { ApiError } from "../http/api-errors";
 import type { FoundationDependencies } from "../ports/foundation";
 
@@ -68,10 +68,12 @@ export async function beginRecording(
   }
 
   const objectKey = recordingObjectKey(conversationId, contentType.value);
+  const uploadToken = dependencies.ids.randomUuid();
   const created = await Result.tryPromise({
     try: () =>
       env.RECORDINGS.createMultipartUpload(objectKey, {
         httpMetadata: { contentType: contentType.value, cacheControl: "private, no-store" },
+        customMetadata: { uploadToken },
       }),
     catch: recordingFailure("create_multipart_upload"),
   });
@@ -92,6 +94,7 @@ export async function beginRecording(
       eventId: `browser:recording-started:${recordingId}`,
       at: value.unixMillis(now),
       recordingId: value.recordingId(recordingId),
+      uploadToken,
     },
     {
       type: ConversationEventType.SessionStarted,
@@ -209,49 +212,36 @@ export async function completeRecordingUpload(
   if (!body.isOk()) return body;
   const initial = await readState(conversationId, dependencies);
   if (!initial.isOk()) return initial;
-  if (initial.value.data.artifact.status === "ready") {
-    const artifact = initial.value.data.artifact;
-    if (body.value.uploadId !== artifact.recordingId || body.value.objectKey !== artifact.r2Key) {
-      return Result.err(
-        new ApiError(409, "recording_not_uploading", "The recording is not uploading."),
-      );
-    }
-    const transcription = await persistTranscriptionJob(
+  const artifact = initial.value.data.artifact;
+  if (
+    artifact.status === "ready" &&
+    body.value.uploadId === artifact.recordingId &&
+    body.value.objectKey === artifact.r2Key
+  ) {
+    return finishRecording(
       env,
       conversationId,
-      artifact.r2Key,
-      artifact.r2Etag,
-      artifact.readyAt,
-    );
-    if (!transcription.isOk()) return transcription;
-    return completedRecordingResult(
-      conversationId,
-      artifact.r2Key,
-      artifact.r2Etag,
       initial.value,
       "recording_upload_completion_replayed",
     );
   }
   if (
     initial.value.tag !== ConversationStateTag.Ending ||
-    initial.value.data.artifact.status !== "uploading"
+    artifact.status !== "uploading" ||
+    body.value.uploadId !== artifact.recordingId
   ) {
     return Result.err(
       new ApiError(409, "recording_not_uploading", "The recording is not uploading."),
     );
   }
-  const objectKey = initial.value.data.artifact.expectedR2Key;
+  const objectKey = artifact.expectedR2Key;
   if (body.value.objectKey !== objectKey) {
     return Result.err(
       new ApiError(409, "recording_key_mismatch", "The recording object key does not match."),
     );
   }
-  const upload = env.RECORDINGS.resumeMultipartUpload(objectKey, body.value.uploadId);
-  const completed = await Result.tryPromise({
-    try: () => upload.complete(body.value.parts),
-    catch: recordingFailure("complete_multipart_upload"),
-  });
-  if (!completed.isOk()) return completed;
+  const committed = await commitRecording(env.RECORDINGS, body.value, artifact.uploadToken);
+  if (!committed.isOk()) return committed;
   const now = dependencies.clock.now();
   const ready = await applyConversationEvent(
     dependencies.conversations.get(conversationId),
@@ -262,64 +252,72 @@ export async function completeRecordingUpload(
       at: value.unixMillis(now),
       recordingId: value.recordingId(body.value.uploadId),
       r2Key: value.r2ObjectKey(objectKey),
-      r2Etag: value.r2Etag(completed.value.etag),
+      r2Etag: value.r2Etag(committed.value.etag),
     },
   );
   if (!ready.isOk()) return Result.err(recordingFailure("verify_recording")(ready.error));
-
-  const transcription = await persistTranscriptionJob(
-    env,
-    conversationId,
-    objectKey,
-    completed.value.etag,
-    now,
-  );
-  if (!transcription.isOk()) return transcription;
-  return completedRecordingResult(
-    conversationId,
-    objectKey,
-    completed.value.etag,
-    ready.value,
-    "recording_upload_completed",
-  );
+  return finishRecording(env, conversationId, ready.value, "recording_upload_completed");
 }
 
-async function persistTranscriptionJob(
+async function commitRecording(
+  bucket: R2Bucket,
+  input: z.output<typeof completionRequestSchema>,
+  uploadToken: string | undefined,
+): Promise<Result<R2Object, ApiError>> {
+  // Old snapshots lack a token. They can still commit, but cannot recover an object by key alone.
+  const findCommitted = async () => {
+    if (uploadToken === undefined) return Result.ok(null);
+    return Result.tryPromise({
+      try: async () => {
+        const object = await bucket.head(input.objectKey);
+        return object?.customMetadata?.uploadToken === uploadToken ? object : null;
+      },
+      catch: recordingFailure("head_committed_recording"),
+    });
+  };
+  const before = await findCommitted();
+  if (!before.isOk()) return before;
+  if (before.value !== null) return Result.ok(before.value);
+
+  const completed = await Result.tryPromise({
+    try: () => bucket.resumeMultipartUpload(input.objectKey, input.uploadId).complete(input.parts),
+    catch: recordingFailure("complete_multipart_upload"),
+  });
+  if (completed.isOk()) return completed;
+
+  // A concurrent completion may have committed between HEAD and complete.
+  const after = await findCommitted();
+  return after.isOk() && after.value !== null ? Result.ok(after.value) : completed;
+}
+
+async function finishRecording(
   env: Env,
   conversationId: string,
-  objectKey: string,
-  etag: string,
-  createdAt: number,
-) {
+  state: ConversationState,
+  outcome: "recording_upload_completed" | "recording_upload_completion_replayed",
+): Promise<Result<RecordingOperationResult, ApiError>> {
+  const artifact = state.data.artifact;
+  if (artifact.status !== "ready") {
+    return Result.err(recordingFailure("verify_recording")(new Error("Recording is not ready.")));
+  }
   const transcription = await Result.tryPromise({
     try: () =>
       enqueueCompletedRecordingTranscription(env, {
         conversationId,
-        objectKey,
-        etag,
-        createdAt,
+        objectKey: artifact.r2Key,
+        etag: artifact.r2Etag,
+        createdAt: artifact.readyAt,
       }),
     catch: recordingFailure("persist_transcription_job"),
   });
-  if (transcription.isOk()) {
-    console.log({
-      kind: "transcription_enqueue",
-      conversationId,
-      outcome: transcription.value,
-    });
-  }
-  return transcription;
-}
-
-function completedRecordingResult(
-  conversationId: string,
-  objectKey: string,
-  etag: string,
-  state: ConversationState,
-  outcome: "recording_upload_completed" | "recording_upload_completion_replayed",
-): Result<RecordingOperationResult, ApiError> {
+  if (!transcription.isOk()) return transcription;
+  console.log({
+    kind: "transcription_enqueue",
+    conversationId,
+    outcome: transcription.value,
+  });
   return Result.ok({
-    response: Response.json({ objectKey, etag }),
+    response: Response.json({ objectKey: artifact.r2Key, etag: artifact.r2Etag }),
     conversationId,
     state,
     outcome,

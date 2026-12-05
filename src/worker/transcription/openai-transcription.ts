@@ -1,6 +1,6 @@
 import { Result } from "better-result";
 
-import { TRANSCRIPTION_MODEL } from "./transcript-artifacts";
+import { TRANSCRIPTION_MODEL } from "./job-registration";
 
 // OpenAI's transcription API rejects files larger than 25 MB. Use decimal MB so
 // the Worker rejects conservatively before buffering or uploading the object.

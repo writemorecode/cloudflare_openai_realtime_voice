@@ -8,7 +8,7 @@ import { ConversationSession } from "../durable-object/conversation-session";
 import { createConversationApi } from "./http/conversation-api";
 import { foundationDependencies } from "./foundation-dependencies";
 import { TranscriptionWorkflow } from "./transcription/transcription-workflow";
-import { reconcileQueuedTranscriptionJobs } from "./transcription/enqueue-transcription";
+import { reconcileQueuedTranscriptionJobs } from "./transcription/transcription-jobs";
 
 export { ConversationSession, TranscriptionWorkflow };
 export default {

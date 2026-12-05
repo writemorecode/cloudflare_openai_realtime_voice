@@ -7,7 +7,7 @@ import {
 import { Result } from "better-result";
 import { z } from "zod";
 
-export const TRANSCRIPTION_MODEL = "gpt-4o-transcribe-diarize";
+import { TRANSCRIPTION_MODEL, type RecordingSource } from "./job-registration";
 
 const openAiSegmentSchema = z
   .object({
@@ -32,22 +32,19 @@ export const openAiTranscriptionResponseSchema = z.object({
 
 export type OpenAiTranscriptionResponse = z.infer<typeof openAiTranscriptionResponseSchema>;
 
-export interface TranscriptSource {
-  readonly objectKey: string;
-  readonly etag: string;
-}
-
-/** Returns the only transcript artifact key stored beside a recording. */
-export function transcriptArtifactKey(sourceObjectKey: string) {
+/** Stores one transcript artifact per job, without overwriting another version of the recording. */
+export function transcriptArtifactKey(sourceObjectKey: string, jobId: string) {
   const separator = sourceObjectKey.lastIndexOf("/");
   if (separator < 1) return Result.err(new Error("The recording object key has no parent prefix."));
-  return Result.ok(`${sourceObjectKey.slice(0, separator)}/transcript.v1.json`);
+  return Result.ok(
+    `${sourceObjectKey.slice(0, separator)}/transcript.${encodeURIComponent(jobId)}.v1.json`,
+  );
 }
 
 /** Converts diarized provider output into the stable application transcript contract. */
 export function createTranscript(
   conversationId: string,
-  source: TranscriptSource,
+  source: RecordingSource,
   response: OpenAiTranscriptionResponse,
   generatedAt: number,
 ): Transcript {
