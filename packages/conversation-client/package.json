@@ -8,7 +8,7 @@
   },
   "dependencies": {
     "@ai-oral-exam/conversation-contract": "workspace:*",
-    "better-result": "3.0.0",
-    "zod": "^4.4.3"
+    "better-result": "3.0.1",
+    "zod": "^4.6.7"
   }
 }

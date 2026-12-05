@@ -1,5 +1,5 @@
 import { applyD1Migrations, env } from "cloudflare:test";
-import type { D1Migration } from "@cloudflare/vitest-pool-workers";
+import type { D1Migration } from "@cloudflare/vitest-plugin";
 
 // SAFETY: the Vitest pool injects this binding from its migrations configuration.
 const testEnv = env as Env & {
